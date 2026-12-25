@@ -1,245 +1,279 @@
+"""Dukan Dost: Twilio webhook for small-shop stock keeping in Bangla."""
+import logging
 import os
-import speech_recognition as sr
-from pydub import AudioSegment
-import io
+import uuid
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Form, Response
-from twilio.twiml.messaging_response import MessagingResponse
-import database  # This will now import your new inventory functions
-from typing import Optional
 from dotenv import load_dotenv
-import requests
-import numpy as np         # <--- ADD THIS
-import cv2                 # <--- ADD THIS
-import easyocr             # <--- ADD THIS
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from twilio.request_validator import RequestValidator
+from twilio.rest import Client
+from twilio.twiml.messaging_response import MessagingResponse
 
-# Load .env secrets
+import database
+import media
+from parser import Command, Line, is_total_row, parse
+
 load_dotenv()
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
-TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("dukandost")
 
-app = FastAPI()
-# NEW: Initialize the OCR Reader (This runs once on startup)
-# It will download the models the first time it runs
-print("Loading EasyOCR models (bn=Bengali, en=English)...")
-ocr_reader = easyocr.Reader(['bn', 'en'])
-print("EasyOCR models loaded.")
+MAX_REPLY = 1500  # Twilio refuses bodies over 1600 characters
 
-# --- DAY 3'S VOICE FUNCTION (Unchanged) ---
-def transcribe_audio_google(audio_url: str) -> str:
+HELP = """দোকান দোস্ত 👋 লিখে, ভয়েসে বা খাতার ছবি তুলে পাঠান:
+
+🛒 বিক্রি: ৫ কেজি চাল ২৫০ টাকা
+📦 মাল কেনা: ৫০ কেজি চাল কিনলাম
+↩️ ফেরত: ফেরত ১ কেজি চাল
+🗑️ নষ্ট: নষ্ট ২টা ডিম
+✏️ স্টক ঠিক করা: স্টক চাল ৪০ কেজি
+🔔 কম হলে জানানো: সতর্কতা চাল ১০ কেজি
+📋 স্টক দেখা: স্টক
+📊 আজকের হিসাব: হিসাব
+❌ শেষেরটা বাতিল: বাতিল"""
+
+TITLES = {"sale": "✅ বিক্রি লেখা হয়েছে", "restock": "📦 মাল যোগ হয়েছে", "return": "↩️ ফেরত নেওয়া হয়েছে",
+          "waste": "🗑️ নষ্ট মাল বাদ হয়েছে", "set": "✏️ স্টক ঠিক করা হয়েছে"}
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    database.init_db()
+    yield
+
+
+app = FastAPI(title="Dukan Dost", lifespan=lifespan)
+
+
+# --- Wording -----------------------------------------------------------------
+
+def num(value: float) -> str:
+    text = f"{value:,.3f}".rstrip("0").rstrip(".")
+    return text.translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+
+
+def describe_error(e: database.StockError) -> str:
+    i = e.info
+    if e.code == "unknown_item":
+        if i["similar"]:
+            return f"⚠️ '{i['item']}' নামে কিছু নেই। আছে: {', '.join(i['similar'])}। পুরো নাম লিখুন।"
+        return f"⚠️ '{i['item']}' আপনার স্টকে নেই। আগে যোগ করুন, যেমন: ৫০ কেজি {i['item']} কিনলাম"
+    if e.code == "wrong_unit":
+        return (f"⚠️ {i['item']} {i['unit']} হিসাবে রাখা আছে, {i['given']} নয়। {i['unit']} দিয়ে লিখুন। "
+                f"{i['given']} হিসাবে রাখতে চাইলে নতুন করে গুনে পাঠান, যেমন: স্টক {i['item']} ১০ {i['given']}")
+    return (f"⚠️ {i['item']} আছে মাত্র {num(i['stock'])} {i['unit']}, {num(i['wanted'])} {i['unit']} বাদ দেওয়া যায় না। "
+            f"গণনা ভুল হলে আগে ঠিক করুন, যেমন: স্টক {i['item']} {num(i['wanted'])} {i['unit']}")
+
+
+def describe_booking(r: dict) -> str:
+    text = f"• {r['item']}: {num(r['quantity'])} {r['unit']}"
+    if r["price"] is not None:
+        text += f", {num(r['price'])} টাকা"
+    text += f" → এখন আছে {num(r['stock'])} {r['unit']}"
+    if r["created"]:
+        text += " (নতুন পণ্য)"
+    if r["low"]:
+        text += f"\n🚨 {r['item']} কমে গেছে, অর্ডার দিন!"
+    return text
+
+
+def ask_for_missing(line: Line) -> str:
+    if line.item:
+        return f"⚠️ '{line.item}' কতটুকু, বুঝিনি। কিছুই লেখা হয়নি। এভাবে পাঠান: ৫ কেজি {line.item} ২৫০ টাকা"
+    return "⚠️ কোন পণ্য, বুঝিনি। কিছুই লেখা হয়নি। এভাবে পাঠান: ৫ কেজি চাল ২৫০ টাকা"
+
+
+# --- Commands ----------------------------------------------------------------
+
+def stock_report(shop: str, lines: list[Line]) -> str:
+    products = database.products(shop)
+    if not products:
+        return "আপনার স্টক এখনো খালি। মাল যোগ করুন, যেমন: ৫০ কেজি চাল কিনলাম"
+    wanted = {line.item for line in lines}
+    chosen = [p for p in products if p["name"] in wanted] if wanted else products
+    if not chosen:
+        return f"⚠️ '{', '.join(filter(None, wanted))}' আপনার স্টকে নেই।"
+    return "📋 স্টক:\n" + "\n".join(
+        f"• {p['name']}: {num(p['stock'])} {p['unit']}{' 🚨' if p['stock'] <= p['reorder_point'] else ''}"
+        for p in chosen)
+
+
+def daily_report(shop: str) -> str:
+    rows = database.today(shop)
+    if not rows:
+        return "📊 আজ এখনো কিছু লেখা হয়নি।"
+    out = ["📊 আজকের হিসাব"]
+    for kind, title in (("sale", "বিক্রি"), ("return", "ফেরত"), ("restock", "মাল কেনা"), ("waste", "নষ্ট")):
+        part = [r for r in rows if r["kind"] == kind]
+        if part:
+            total = sum(r["taka"] for r in part)
+            out.append(f"\n{title}" + (f": {num(total)} টাকা" if total else ":"))
+            out += [f"• {r['item']}: {num(r['quantity'])} {r['unit']}" for r in part]
+    unpriced = sum(r["unpriced"] for r in rows if r["kind"] == "sale")
+    if unpriced:
+        out.append(f"\n({num(unpriced)}টি বিক্রির দাম লেখা নেই, তাই মোটে ধরা হয়নি)")
+    return "\n".join(out)
+
+
+def undo(shop: str) -> str:
+    rows = database.undo_last(shop)
+    if not rows:
+        return "বাতিল করার মতো কিছু নেই।"
+    return "❌ শেষেরটা বাতিল হয়েছে:\n" + "\n".join(
+        f"• {r['item']} → এখন আছে {num(r['stock'])} {r['unit']}" for r in rows)
+
+
+def run(shop: str, batch: str, command: Command) -> str:
+    if command.kind == "help":
+        return HELP
+    if command.kind == "undo":
+        return undo(shop)
+    if command.kind == "summary":
+        return daily_report(shop)
+    if command.kind == "stock":
+        return stock_report(shop, command.lines)
+    if command.kind == "unclear":
+        return "বুঝতে পারিনি। 'সাহায্য' লিখলে নিয়ম দেখাবো।\nযেমন: ৫ কেজি চাল ২৫০ টাকা"
+
+    bad = next((line for line in command.lines if not line.complete(command.kind)), None)
+    if bad or not command.lines:
+        return ask_for_missing(bad or Line())
     try:
-        audio_response = requests.get(audio_url, auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN))
-        audio_response.raise_for_status()
-        audio_data = audio_response.content
-    except Exception as e:
-        print(f"Error downloading audio: {e}")
-        return "ERROR: Could not download audio file."
+        if command.kind == "alert":
+            return "\n".join(f"🔔 {p['name']} {num(p['reorder_point'])} {p['unit']} বা কম হলে জানাবো।"
+                             for p in database.set_alert(shop, batch, command.lines))
+        results = database.apply(shop, batch, command.kind, command.lines)
+    except database.StockError as e:
+        return describe_error(e)
+    return f"{TITLES[command.kind]}\n" + "\n".join(map(describe_booking, results))
 
+
+def handle_text(shop: str, batch: str, text: str) -> str:
+    return run(shop, batch, parse(text, [p["name"] for p in database.products(shop)]))
+
+
+def handle_ledger(shop: str, batch: str, rows: list[str], caption: str) -> str:
+    """Books the rows that read cleanly and lists the rest. One undo reverses the photo."""
+    kind = parse(caption).kind
+    if kind not in database.SIGN:
+        kind = "sale"
+    names = [p["name"] for p in database.products(shop)]
+    booked, failed = [], []
+    for row in rows:
+        command = parse(row, names, default=kind)
+        stocked = any(line.item in names for line in command.lines)
+        bookable = command.kind in database.SIGN
+        if not command.lines or not stocked and (not bookable or is_total_row(row)):
+            continue  # headings, dates, totals
+        try:
+            # OCR noise must not become a new product, so only stocked items count.
+            if not bookable or not all(line.complete(command.kind) and line.item in names for line in command.lines):
+                raise ValueError
+            booked += database.apply(shop, batch, command.kind, command.lines)
+        except (ValueError, database.StockError) as e:
+            failed.append(f"• {row}" + (f"\n  {describe_error(e)}" if isinstance(e, database.StockError) else ""))
+    if not booked and not failed:
+        return "ছবিতে কোনো হিসাব খুঁজে পাইনি। আলোতে সোজা করে আবার তুলুন।"
+    parts = []
+    if booked:
+        parts.append(f"{TITLES[kind]}\n" + "\n".join(map(describe_booking, booked)))
+    if failed:
+        parts.append("⚠️ এগুলো লেখা হয়নি, লিখে পাঠান:\n" + "\n".join(failed))
+    if booked:
+        parts.append("ভুল হলে 'বাতিল' লিখুন।")
+    return "\n\n".join(parts)
+
+
+def handle_media(shop: str, batch: str, url: str, content_type: str, caption: str) -> str:
     try:
-        AudioSegment.converter = "./ffmpeg.exe"
-        AudioSegment.ffprobe = "./ffprobe.exe"
-        ogg_audio = AudioSegment.from_file(io.BytesIO(audio_data), format="ogg")
-        wav_io = io.BytesIO()
-        ogg_audio.export(wav_io, format="wav")
-        wav_io.seek(0)
-    except Exception as e:
-        print(f"Error converting audio: {e}")
-        return "ERROR: Could not convert audio file."
+        if content_type.startswith("image/"):
+            return handle_ledger(shop, batch, media.read_ledger(media.download(url)), caption)
+        if content_type.startswith("audio/") or content_type == "application/ogg":
+            heard = media.transcribe(media.download(url))
+            return f"🎤 শুনেছি: {heard}\n\n{handle_text(shop, batch, heard)}"
+        return "আমি শুধু লেখা, ভয়েস নোট আর খাতার ছবি বুঝি।"
+    except media.MediaError as e:
+        return str(e)
 
-    r = sr.Recognizer()
+
+# --- Twilio ------------------------------------------------------------------
+
+def split_reply(text: str) -> list[str]:
+    parts = [""]
+    for line in text.split("\n"):
+        for piece in [line[i : i + MAX_REPLY] for i in range(0, len(line), MAX_REPLY)] or [""]:
+            if len(parts[-1]) + len(piece) + 1 > MAX_REPLY:
+                parts.append("")
+            parts[-1] += ("\n" if parts[-1] else "") + piece
+    return parts
+
+
+def send(to: str, from_: str, text: str):
+    client = Client(os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"])
+    for part in split_reply(text):
+        client.messages.create(to=to, from_=from_, body=part)
+
+
+def process_media(form: dict, batch: str):
+    # ponytail: in-process background work, so a restart mid-photo loses that message.
+    # Move to a real queue if that starts to matter.
+    replies = []
+    for i in range(int(form["NumMedia"])):
+        try:
+            replies.append(handle_media(form["From"], batch, form.get(f"MediaUrl{i}", ""),
+                                        form.get(f"MediaContentType{i}", ""), form.get("Body", "")))
+        except Exception:
+            log.exception("media processing failed")
+            replies.append("দুঃখিত, একটি সমস্যা হয়েছে। 'স্টক' লিখে দেখুন, না হলে আবার পাঠান।")
     try:
-        with sr.AudioFile(wav_io) as source:
-            audio = r.record(source)
-        transcribed_text = r.recognize_google(audio, language="bn-BD")
-        return transcribed_text
-    except sr.UnknownValueError:
-        print("Google Speech Recognition could not understand audio")
-        return "ERROR: I could not understand what you said."
-    except sr.RequestError as e:
-        print(f"Google Speech Recognition error: {e}")
-        return "ERROR: Google's speech service is down."
-    except Exception as e:
-        print(f"A new error occurred: {e}")
-        return "ERROR: AI service failed."
+        send(form["From"], form["To"], "\n\n".join(replies))
+    except Exception:
+        log.exception("could not send reply")
 
 
-# --- NEW FUNCTION FOR DAY 5 (Fuzzier Parser) ---
-def parse_message(text: str) -> dict:
-    """
-    A simple parser to find item, quantity, and price.
-    This version is "fuzzier" to handle OCR errors.
-    """
-    known_items = ['চাল', 'ডাল', 'hello']
-    
-    words = text.split() 
-    
-    parsed_data = {
-        "item_name": None,
-        "quantity": None,
-        "price": None
-    }
-    
-    try:
-        # Loop through words to find both item name and quantity
-        for i, word in enumerate(words):
-            # 1. Find the Item Name (Accept 'I' as a typo for 'ল')
-            if 'চাল' in word or 'চান' in word or 'চIন' in word:
-                # Standardize the item name to 'চাল'
-                parsed_data["item_name"] = 'চাল'
-            elif 'ডাল' in word:
-                parsed_data["item_name"] = 'ডাল'
-            elif 'hello' in word:
-                 parsed_data["item_name"] = 'hello'
+def twiml(text: str = "") -> Response:
+    reply = MessagingResponse()
+    for part in split_reply(text) if text else []:
+        reply.message(part)
+    return Response(str(reply), media_type="application/xml")
 
-            # 2. Find Quantity (Look for numbers anywhere)
-            if word.isdigit():
-                parsed_data["quantity"] = int(word)
-                
-            # 3. Find Price (Look for words near 'টাকা')
-            if 'টাকা' in word or 'taka' in word:
-                if i > 0 and words[i-1].isdigit(): 
-                    parsed_data["price"] = int(words[i-1])
 
-        # Post-processing: If we found a quantity, ensure we have an item.
-        # This simplifies the logic by assuming the item is found somewhere near the number.
-        if parsed_data["quantity"] and not parsed_data["item_name"]:
-            # This is a hack for a messy parse: assume the next word is the item
-            next_index = words.index(str(parsed_data["quantity"])) + 1
-            if next_index < len(words):
-                if 'চাল' in words[next_index] or 'চান' in words[next_index]:
-                    parsed_data["item_name"] = 'চাল'
+async def twilio_form(request: Request) -> dict:
+    """The form fields, once the request is proven to come from Twilio."""
+    form = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+    if os.getenv("SKIP_TWILIO_SIGNATURE") != "1":  # local development only
+        token = os.getenv("TWILIO_AUTH_TOKEN")
+        if not token:
+            log.error("TWILIO_AUTH_TOKEN is not set; refusing all messages")
+            raise HTTPException(503, "Not configured")
+        # Behind a tunnel or proxy the app may see http://, but Twilio signed the public URL.
+        base = os.getenv("PUBLIC_URL", "").rstrip("/")
+        url = base + request.url.path if base else str(request.url)
+        if not RequestValidator(token).validate(url, form, request.headers.get("X-Twilio-Signature", "")):
+            log.warning("bad Twilio signature for %s; is PUBLIC_URL right?", url)
+            raise HTTPException(403, "Invalid signature")
+    if not form.get("From") or not form.get("NumMedia", "0").isdigit():
+        raise HTTPException(400, "Not a Twilio message")
+    return form
 
-    except Exception as e:
-        print(f"Parser Error: {e}")
-        
-    return parsed_data
-# --- END OF NEW FUNCTION ---
-
-# --- NEW FUNCTION FOR DAY 5 ---
-def transcribe_image_ocr(image_url: str) -> str:
-    """Downloads an image from Twilio and uses EasyOCR to read handwritten text."""
-    try:
-        # 1. Download the protected Twilio image
-        image_response = requests.get(image_url, auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN))
-        image_response.raise_for_status()
-        
-        # 2. Convert the downloaded image data (bytes) into a format CV2 can read
-        image_array = np.frombuffer(image_response.content, np.uint8)
-        img = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
-
-    except Exception as e:
-        print(f"Error downloading or processing image: {e}")
-        return "ERROR: Could not read image file."
-
-    try:
-        # 3. Use EasyOCR to read the text from the image
-        # 'detail = 0' makes it faster and just returns a list of strings
-        result = ocr_reader.readtext(img, detail=0)
-        
-        # 4. Stitch all the found text blocks into one single string
-        transcribed_text = " ".join(result)
-        return transcribed_text
-        
-    except Exception as e:
-        print(f"Error during OCR processing: {e}")
-        return "ERROR: AI service failed."
-# --- END OF NEW FUNCTION ---
 
 @app.get("/")
-def read_root():
+def health():
     return {"message": "DukanDost API is running!"}
 
-@app.get("/test")
-def read_test():
-    print("!!! BROWSER TEST WORKED !!!")
-    return {"message": "Success! The ngrok tunnel is working!"}
 
-
-# --- UPDATED WEBHOOK FOR DAY 5 ---
 @app.post("/webhook")
-async def webhook(
-    From: str = Form(...), 
-    Body: str = Form(...),
-    NumMedia: int = Form(0),
-    MediaUrl0: Optional[str] = Form(None),
-    MediaContentType0: Optional[str] = Form(None)
-):
-
-    print(f"--- New Request from {From} ---")
-    response = MessagingResponse()
-    
-    # This variable will be set by one of the paths
-    reply_message = "" 
-
-    if NumMedia > 0 and MediaUrl0 is not None:
-        # --- THIS ENTIRE BLOCK IS NOW INDENTED ---
-        transcribed_text = ""
-        
-        # Check if the media content type contains "image"
-        if MediaContentType0 and "image" in MediaContentType0:
-            # IT'S AN IMAGE!
-            print("Image message received. Transcribing with OCR...")
-            transcribed_text = transcribe_image_ocr(MediaUrl0)
-
-        # Check if the media content type contains "audio" or "ogg"
-        elif MediaContentType0 and ("audio" in MediaContentType0 or "ogg" in MediaContentType0):
-            # IT'S A VOICE NOTE!
-            print("Audio message received. Transcribing with Google...")
-            transcribed_text = transcribe_audio_google(MediaUrl0)
-
-        else:
-            # It's some other media (video, gif?) we don't support
-            print(f"Unsupported media type: {MediaContentType0}")
-            reply_message = "I can only understand voice notes and photos of ledgers."
-            response.message(reply_message)
-            return Response(content=str(response), media_type="application/xml")
-
-        # --- From here, the Day 4 logic is the same (and also indented) ---
-        
-        print(f"Transcribed Text: {transcribed_text}")
-
-        # Step 2: Parse the text to get data
-        parsed_data = parse_message(transcribed_text)
-        print(f"Parsed Data: {parsed_data}")
-        
-        item = parsed_data.get("item_name")
-        quantity = parsed_data.get("quantity")
-        
-        # Step 3: Use the data!
-        if item and quantity:
-            # We have an item and a quantity! Let's update stock.
-            print(f"Updating stock for {item}...")
-            stock_update = database.update_stock(item, quantity)
-            
-            if "error" in stock_update:
-                reply_message = f"Error: {stock_update['error']}"
-            else:
-                # This is the "Smart Alert"!
-                new_stock = stock_update['new_stock']
-                reply_message = f"✅ Sale logged: {quantity} {item}. \nNew stock is: {new_stock}."
-                
-                if stock_update['alert_needed']:
-                    # Add the alert!
-                    reply_message += f"\n\n🚨 LOW STOCK ALERT! 🚨\nYour stock for {item} is at {new_stock}. Time to reorder!"
-        
-        elif item and not quantity:
-            # Found item, but no quantity
-            reply_message = f"I heard you mention '{item}', but I didn't understand the quantity. Try '৫ কেজি চাল' (5 kg rice)."
-        
-        elif not transcribed_text.startswith("ERROR:"):
-            # Just random speech that wasn't an error
-            reply_message = f"I heard: '{transcribed_text}' \n(I only understand sales, like '৫ কেজি চাল ২৫০ টাকা')"
-        
-        else:
-            # This catches errors from transcription
-            reply_message = transcribed_text # e.g., "ERROR: Could not convert audio file."
-
-    else:
-        # It's a plain text message (Day 2 logic)
-        print(f"Text message received: {Body}")
-        database.save_message(From, Body)
-        reply_message = f"You sent: '{Body}'. Send me a voice note or photo!"
-
-    # Send the reply (This runs for all paths)
-    response.message(reply_message)
-    return Response(content=str(response), media_type="application/xml")
+def webhook(background: BackgroundTasks, form: dict = Depends(twilio_form)):
+    shop, body = form["From"], form.get("Body", "")
+    batch = form.get("MessageSid") or uuid.uuid4().hex
+    if not database.claim_message(batch, shop, body):
+        return twiml()  # Twilio retried something we already handled
+    if int(form.get("NumMedia", "0")):
+        # OCR and speech can outlast Twilio's 15 s limit, so answer through the API later.
+        background.add_task(process_media, form, batch)
+        return twiml()
+    try:
+        return twiml(handle_text(shop, batch, body))
+    except Exception:
+        log.exception("text processing failed")
+        return twiml("দুঃখিত, একটি সমস্যা হয়েছে। আবার চেষ্টা করুন।")

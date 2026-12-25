@@ -1,24 +1,14 @@
-# Virtual Environment
 venv/
-
-# Python cache
+.venv/
 __pycache__/
-
-# VSCode settings
+.pytest_cache/
 .vscode/
 
-# Databases
+# Shop data and secrets
 *.db
-
-# Secret keys
-*.json
-service-account-key.json
-# Secret API keys
+*.db-journal
 .env
+*.json
 
-# Ignore executables and libraries
 *.exe
 *.dll
-
-# BUT, do NOT ignore ngrok.exe
-!ngrok.exe
