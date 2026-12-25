@@ -8,7 +8,7 @@ Dukan Dost:  ✅ বিক্রি লেখা হয়েছে
              • চাল: ৫ কেজি, ২৫০ টাকা → এখন আছে ৯৫ কেজি
 ```
 
-**Contents:** [Features](#features) · [What you can send](#what-you-can-send) · [Architecture](#architecture) · [Getting started](#getting-started) · [Configuration](#configuration) · [Deployment](#deployment) · [Tests](#tests) · [Limitations](#limitations)
+**Contents:** [Features](#features) · [What you can send](#what-you-can-send) · [Architecture](#architecture) · [Getting started](#getting-started) · [Configuration](#configuration) · [Deployment](#deployment) · [Tests](#tests) · [Limitations](#limitations) · [License](#license)
 
 ## Features
 
@@ -152,3 +152,7 @@ FFmpeg must be on the PATH. The tests use stand-ins for Twilio, Google and EasyO
 - If the server restarts while reading a photo or voice note, that message is lost and must be sent again.
 - Everything is booked under the day it is sent, even if the message says গতকাল.
 - Credit sales (বাকি) are booked as normal sales. Who owes what is not tracked.
+
+## License
+
+[MIT](LICENSE)
